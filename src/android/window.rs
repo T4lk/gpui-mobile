@@ -89,6 +89,146 @@ fn tap_hits_focused_input(
     })
 }
 
+type InputCallback = Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>;
+
+/// A touch ID no real contact gets (they count up from zero): a cancel for it
+/// reaches GPUI as touch input without affecting its gesture recognizer.
+const NO_CONTACT: gpui::TouchId = gpui::TouchId(u64::MAX);
+
+/// When to clear hover again after a lifted pan may have flung, capped at the
+/// end of the longest possible fling.
+const HOVER_CLEAR_AFTER_FLING: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(600),
+    std::time::Duration::from_millis(1500),
+    std::time::Duration::from_secs(4),
+];
+
+/// Per-window touch bookkeeping shared by the touch callback and its timers.
+struct TouchRelay {
+    fling_guard: crate::fling_guard::FlingGuard,
+    long_press: crate::long_press::LongPress,
+    next_id: u64,
+    /// Bumped by every contact that starts; deferred hover clears check it.
+    contact_generation: u64,
+}
+
+impl TouchRelay {
+    fn new() -> Self {
+        Self {
+            fling_guard: crate::fling_guard::FlingGuard::new(),
+            long_press: crate::long_press::LongPress::new(),
+            next_id: 0,
+            contact_generation: 0,
+        }
+    }
+
+    fn allocate(next_id: &mut u64) -> gpui::TouchId {
+        let id = gpui::TouchId(*next_id);
+        *next_id = next_id.checked_add(1).expect("touch ID exhausted");
+        id
+    }
+
+    fn next_touch_id(&mut self) -> gpui::TouchId {
+        Self::allocate(&mut self.next_id)
+    }
+}
+
+fn touch_event(
+    id: gpui::TouchId,
+    phase: gpui::TouchPhase,
+    position: gpui::Point<gpui::Pixels>,
+) -> gpui::TouchEvent {
+    gpui::TouchEvent {
+        id,
+        phase,
+        position,
+        predicted_position: None,
+        force: None,
+    }
+}
+
+/// Runs `f` on the main thread after `delay`. Without a platform (headless
+/// tests) it never runs.
+fn run_on_main_after(delay: std::time::Duration, f: impl FnOnce() + Send + 'static) {
+    let Some(platform) = super::jni::platform() else {
+        return;
+    };
+    let dispatcher = platform.background_executor();
+    let main = Arc::clone(&dispatcher);
+    dispatcher.dispatch_after(delay, move || main.dispatch_on_main_thread(f));
+}
+
+/// Ends hover after touch input.
+///
+/// GPUI keeps the pointer where the last tap or pan put it, and `on_hover`
+/// listeners hit-test that position on every frame, so whatever was touched
+/// last would stay hovered. A zero scroll off the window moves the pointer
+/// away without changing GPUI's input modality (a mouse move would make it
+/// mouse, showing hover styles), and an exit clears listeners that are
+/// hovered now.
+fn clear_touch_hover(cb: &mut dyn FnMut(gpui::PlatformInput) -> DispatchEventResult) {
+    let away = gpui::point(gpui::px(-10_000.), gpui::px(-10_000.));
+    let _ = cb(gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+        position: away,
+        delta: gpui::ScrollDelta::Pixels(gpui::Point::default()),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Touch,
+    }));
+    let _ = cb(gpui::PlatformInput::MouseExited(gpui::MouseExitEvent {
+        position: away,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    }));
+}
+
+/// The long-press timer of an armed contact ran out (see `crate::long_press`):
+/// offer GPUI a long press, and deliver a right click if nothing claims it.
+fn fire_long_press(relay: &Mutex<TouchRelay>, cb: &InputCallback, generation: u64) {
+    let Some(fired) = relay.lock().long_press.fire(generation) else {
+        return;
+    };
+    let mut cb = cb.lock();
+    let claimed = cb(gpui::PlatformInput::LongPress(gpui::LongPressEvent {
+        phase: gpui::TouchPhase::Started,
+        start_position: fired.start,
+        position: fired.position,
+    }))
+    .default_prevented;
+    // GPUI's recognizer still holds the contact as a potential tap or pan.
+    let mut relayed = Vec::new();
+    relay.lock().fling_guard.relay(
+        touch_event(fired.id, gpui::TouchPhase::Cancelled, fired.position),
+        || NO_CONTACT,
+        |event| relayed.push(event),
+    );
+    for event in relayed {
+        let _ = cb(gpui::PlatformInput::Touch(event));
+    }
+    if !claimed {
+        let _ = cb(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Right,
+            position: fired.start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        let _ = cb(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Right,
+            position: fired.start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }));
+        // The press switched GPUI to mouse modality, which shows hover styles.
+        let _ = cb(gpui::PlatformInput::Touch(touch_event(
+            NO_CONTACT,
+            gpui::TouchPhase::Cancelled,
+            fired.start,
+        )));
+    }
+    relay.lock().long_press.resolve(&fired, claimed);
+}
+
 /// Lightweight, owned window handle for wgpu surface creation.
 /// Stores the raw ANativeWindow pointer and implements the traits
 /// required by `WgpuRenderer::new` (`Clone + Debug + Send + Sync + 'static`).
@@ -143,7 +283,19 @@ const HIGH_FRAME_RATE: f32 = 120.0;
 // nicer wrappers — reintroducing a static link would crash on pre-API-30.
 fn load_libandroid_symbol(name: &[u8]) -> *mut c_void {
     debug_assert_eq!(name.last().copied(), Some(0));
-    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }
+    unsafe {
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast());
+        if !symbol.is_null() {
+            return symbol;
+        }
+        // `RTLD_DEFAULT` searches only the caller's linker namespace, which
+        // does not hold the system's libandroid; ask that library directly.
+        let lib = libc::dlopen(b"libandroid.so\0".as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if lib.is_null() {
+            return std::ptr::null_mut();
+        }
+        libc::dlsym(lib, name.as_ptr().cast())
+    }
 }
 
 fn load_set_frame_rate() -> Option<SetFrameRateFn> {
@@ -236,7 +388,7 @@ fn request_high_frame_rate(window: &NativeWindow) {
     match status {
         Some(0) => log::info!("Requested 120 Hz frame rate"),
         Some(status) => log::warn!("ANativeWindow_setFrameRate* failed with status {status}"),
-        None => log::debug!("Skipping high frame rate request on API {api_level}"),
+        None => log::info!("Skipping high frame rate request on API {api_level}"),
     }
 }
 
@@ -1736,20 +1888,17 @@ impl PlatformWindow for AndroidPlatformWindow {
         *self.ime_input_callback.lock() = send_callback;
         let input_cb = Arc::clone(&self.ime_input_callback);
 
-        // Preserve raw contacts so GPUI can arbitrate long presses, claimed
-        // control drags and ordinary pans, including hover suppression and inertia.
-        // `FlingGuard` keeps a contact that stops a fling from inheriting its axis.
+        // Preserve raw contacts so GPUI can arbitrate claimed control drags and
+        // ordinary pans, including hover suppression and inertia.
+        // `FlingGuard` keeps a contact that stops a fling from inheriting its axis;
+        // `LongPress` turns a held contact into a long press or a right click
+        // (see `crate::long_press`); and every lifted contact moves GPUI's pointer
+        // off the window so `on_hover` listeners do not stay hovered under it.
         {
             let cb = Arc::clone(&input_cb);
             let window = Arc::downgrade(&self.window);
-            let mut next_id = 0u64;
-            let mut next_touch_id = move || {
-                let id = gpui::TouchId(next_id);
-                next_id = next_id.checked_add(1).expect("touch ID exhausted");
-                id
-            };
+            let relay = Arc::new(Mutex::new(TouchRelay::new()));
             let mut active_touches = HashMap::new();
-            let mut fling_guard = crate::fling_guard::FlingGuard::new();
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
@@ -1758,9 +1907,10 @@ impl PlatformWindow for AndroidPlatformWindow {
                     3 => gpui::TouchPhase::Cancelled,
                     _ => return,
                 };
+                let others_down = active_touches.keys().any(|id| *id != touch.id);
                 let id = if phase == gpui::TouchPhase::Started {
                     // Android pointer IDs are reused after release.
-                    let id = next_touch_id();
+                    let id = relay.lock().next_touch_id();
                     active_touches.insert(touch.id, id);
                     id
                 } else {
@@ -1773,19 +1923,93 @@ impl PlatformWindow for AndroidPlatformWindow {
                     return;
                 };
                 let scale = window.scale_factor();
-                let event = gpui::TouchEvent {
+                let event = touch_event(
                     id,
                     phase,
-                    position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
-                    predicted_position: None,
-                    force: None,
-                };
-                let mut cb = cb.lock();
-                fling_guard.relay(event, &mut next_touch_id, |event| {
-                    cb(gpui::PlatformInput::Touch(event));
-                });
-                if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
+                    gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
+                );
+                let ended = matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled);
+                if ended {
                     active_touches.remove(&touch.id);
+                }
+
+                let route = relay.lock().long_press.route(&event);
+                let mut relayed = Vec::new();
+                match route {
+                    crate::long_press::Route::Swallow => {}
+                    crate::long_press::Route::LongPress { phase, start } => {
+                        let _ = cb.lock()(gpui::PlatformInput::LongPress(gpui::LongPressEvent {
+                            phase,
+                            start_position: start,
+                            position: event.position,
+                        }));
+                    }
+                    crate::long_press::Route::Forward => {
+                        {
+                            let mut relay = relay.lock();
+                            let TouchRelay {
+                                fling_guard,
+                                next_id,
+                                ..
+                            } = &mut *relay;
+                            fling_guard.relay(
+                                event.clone(),
+                                || TouchRelay::allocate(next_id),
+                                |event| relayed.push(event),
+                            );
+                        }
+                        let mut claimed_as_drag = false;
+                        {
+                            let mut cb = cb.lock();
+                            for relayed in relayed {
+                                let real = relayed.id == id;
+                                let result = cb(gpui::PlatformInput::Touch(relayed));
+                                // GPUI resolves a claimed touch drag while handling
+                                // the contact's start and reports it as prevented.
+                                claimed_as_drag |= real && result.default_prevented;
+                            }
+                        }
+                        if phase == gpui::TouchPhase::Started {
+                            let generation =
+                                relay
+                                    .lock()
+                                    .long_press
+                                    .arm(&event, others_down, claimed_as_drag);
+                            if let Some(generation) = generation {
+                                let relay = Arc::clone(&relay);
+                                let cb = Arc::clone(&cb);
+                                run_on_main_after(crate::long_press::DELAY, move || {
+                                    fire_long_press(&relay, &cb, generation);
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if phase == gpui::TouchPhase::Started {
+                    relay.lock().contact_generation += 1;
+                } else if ended && active_touches.is_empty() {
+                    clear_touch_hover(&mut *cb.lock());
+                    // Momentum scrolls at the pan's start and so moves the pointer
+                    // back there; clear again once a fling has likely ended, unless
+                    // another contact began meanwhile.
+                    let (generation, momentum_until) = {
+                        let relay = relay.lock();
+                        (relay.contact_generation, relay.fling_guard.momentum_until())
+                    };
+                    let now = std::time::Instant::now();
+                    if let Some(until) = momentum_until.filter(|until| *until > now) {
+                        for delay in HOVER_CLEAR_AFTER_FLING {
+                            let delay = delay.min(until - now);
+                            let relay = Arc::clone(&relay);
+                            let cb = Arc::clone(&cb);
+                            run_on_main_after(delay, move || {
+                                if relay.lock().contact_generation == generation {
+                                    clear_touch_hover(&mut *cb.lock());
+                                }
+                            });
+                        }
+                    }
                 }
             });
         }
@@ -2442,8 +2666,15 @@ mod tests {
         send_touch(&window, 2, 240.);
         send_touch(&window, 1, 242.);
         let events = events.lock();
-        assert_eq!(events.len(), 3);
-        let contacts = events
+        // The lift is followed by the hover clear (`clear_touch_hover`).
+        assert!(matches!(
+            &events[3..],
+            [
+                gpui::PlatformInput::Scroll(_),
+                gpui::PlatformInput::MouseExited(_)
+            ]
+        ));
+        let contacts = events[..3]
             .iter()
             .map(|event| {
                 let gpui::PlatformInput::Touch(touch) = event else {
@@ -2474,8 +2705,12 @@ mod tests {
         send_touch(&window, 1, 280.);
         window.request_frame();
         let events = events.lock();
-        assert_eq!(events.len(), 3);
-        assert!(matches!(&events[2], gpui::PlatformInput::Touch(event)
+        let touches = events
+            .iter()
+            .filter(|event| matches!(event, gpui::PlatformInput::Touch(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(touches.len(), 3);
+        assert!(matches!(touches[2], gpui::PlatformInput::Touch(event)
             if event.phase == gpui::TouchPhase::Cancelled));
     }
 

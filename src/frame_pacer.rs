@@ -42,7 +42,7 @@ pub(crate) struct FramePacer {
     /// The display's refresh interval: how long a frame may take before the
     /// next one stops waiting for a vsync, and the spacing of the fallback
     /// clock.
-    interval: Duration,
+    interval: Cell<Duration>,
     /// A vsync callback is posted and has not fired yet.
     posted: Cell<bool>,
     /// A vsync fired (or the fallback clock ran out) and the frame it owes has
@@ -61,7 +61,7 @@ impl FramePacer {
     pub(crate) fn with_vsync(post_vsync: PostVsync, interval: Duration) -> Self {
         Self {
             post_vsync: Some(post_vsync),
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             due: Cell::new(false),
             fallback_due_at: Cell::new(None),
@@ -73,7 +73,7 @@ impl FramePacer {
     pub(crate) fn with_clock(interval: Duration) -> Self {
         Self {
             post_vsync: None,
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             due: Cell::new(false),
             fallback_due_at: Cell::new(None),
@@ -92,7 +92,7 @@ impl FramePacer {
         let interval_elapsed = self
             .last_frame_at
             .get()
-            .is_none_or(|last| now.duration_since(last) >= self.interval);
+            .is_none_or(|last| now.duration_since(last) >= self.interval.get());
         match &self.post_vsync {
             Some(_) if interval_elapsed => self.due.set(true),
             Some(post) => {
@@ -103,10 +103,15 @@ impl FramePacer {
                 let earliest = self
                     .last_frame_at
                     .get()
-                    .map_or(now, |last| last + self.interval);
+                    .map_or(now, |last| last + self.interval.get());
                 self.fallback_due_at.set(Some(earliest.max(now)));
             }
         }
+    }
+
+    /// The display's refresh interval changed (a mode switch).
+    pub(crate) fn set_interval(&self, interval: Duration) {
+        self.interval.set(interval);
     }
 
     /// The posted vsync callback fired: the frame it owes is now due.

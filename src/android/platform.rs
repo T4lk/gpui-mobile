@@ -309,6 +309,27 @@ pub(crate) fn load_deferred_emoji_font() {
     }
 }
 
+thread_local! {
+    /// GPUI's `on_displays_changed` callback (main thread only, like GPUI).
+    static DISPLAYS_CHANGED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tells GPUI to re-read the displays. Call on the main thread, outside any
+/// GPUI update (from the event loop), and not while holding platform state.
+pub(crate) fn notify_displays_changed() {
+    let callback = DISPLAYS_CHANGED.with(|slot| slot.borrow_mut().take());
+    if let Some(mut callback) = callback {
+        callback();
+        DISPLAYS_CHANGED.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(callback);
+            }
+        });
+    }
+}
+
 impl AndroidPlatform {
     // ── constructors ─────────────────────────────────────────────────────────
 
@@ -753,8 +774,10 @@ impl AndroidPlatform {
         asset_manager: &ndk::asset::AssetManager,
     ) {
         let display = AndroidDisplay::from_activity(native_window, asset_manager);
-        let mut state = self.state.lock();
-        state.displays = DisplayList::single(display);
+        self.state.lock().displays = DisplayList::single(display);
+        // GPUI snapshots displays at startup (the 0×0 placeholder then); let it
+        // re-read them so `Window::refresh_interval` and bounds are real.
+        notify_displays_changed();
     }
 
     // ── clipboard ─────────────────────────────────────────────────────────────
@@ -1066,7 +1089,10 @@ impl AndroidPlatform {
     ///
     /// Useful in headless tests where there is no real ALooper.
     pub fn flush_main_thread_tasks(&self) {
-        self.state.lock().dispatcher.flush_main_thread_tasks();
+        // Not under `state`: the tasks are GPUI's and call back into the platform
+        // (`Window::new` asks for `primary_display`), which would deadlock on it.
+        let dispatcher = self.state.lock().dispatcher.clone();
+        dispatcher.flush_main_thread_tasks();
     }
 }
 
@@ -1087,6 +1113,14 @@ impl PlatformGestures for AndroidGestures {
             // the nominal 160 dpi pairing this constructor documents is the
             // right one.
             scroll_physics: ScrollPhysics::android(),
+            // The window recognizes long presses itself (`crate::long_press`),
+            // falling back to a right click GPUI's recognizer cannot deliver;
+            // keep the recognizer's own deadline well past it so the two never
+            // both fire on one contact. (By then the window has cancelled an
+            // armed contact in the recognizer; a contact it did not arm is a
+            // claimed drag or one of several fingers. Not longer still: each
+            // contact leaves a timer this long in the dispatcher's queue.)
+            long_press_duration: std::time::Duration::from_secs(10),
             // The rest of `ViewConfiguration` (touch slop, tap timeouts) is
             // close enough to GPUI's defaults to leave alone; reading the real
             // values over JNI is a separate change.
@@ -1303,8 +1337,11 @@ impl Platform for AndroidPlatform {
         });
     }
 
-    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {
-        // Android reports no display hot-plug configuration callback here; no-op.
+    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
+        // Android has no hot-plug here; the one display changes when a new
+        // surface arrives (`update_primary_display`) and when the
+        // choreographer reports a refresh rate (`frame_source`).
+        DISPLAYS_CHANGED.with(|slot| *slot.borrow_mut() = Some(callback));
     }
 
     fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {

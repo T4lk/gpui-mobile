@@ -808,6 +808,13 @@ fn process_input_events(app: &AndroidApp) {
                             let key_code: u32 = key_event.key_code().into();
                             let meta_state: u32 = key_event.meta_state().0;
 
+                            // Volume, media and other system keys go back to Android:
+                            // consumed here, the volume keys never change the volume and
+                            // media keys never reach the app's MediaSession.
+                            if crate::android::keyboard::is_system_key(key_code as i32) {
+                                return android_activity::InputStatus::Unhandled;
+                            }
+
                             let unicode_char = unicode_char_for_key_event(
                                 key_code as i32,
                                 action,

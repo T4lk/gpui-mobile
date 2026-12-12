@@ -78,6 +78,8 @@ pub(crate) mod fling_guard;
 pub(crate) mod frame_demand;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod frame_pacer;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) mod long_press;
 pub mod momentum;
 #[cfg(all(feature = "offscreen", any(target_os = "ios", target_os = "android")))]
 pub mod offscreen;

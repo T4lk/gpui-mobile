@@ -71,6 +71,12 @@ impl FlingGuard {
         }
     }
 
+    /// Until when momentum from the last released pan may still be running.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn momentum_until(&self) -> Option<Instant> {
+        self.momentum_until
+    }
+
     /// Relays `event`, preceded by a synthetic contact when it begins while
     /// momentum may still be running.
     pub(crate) fn relay(

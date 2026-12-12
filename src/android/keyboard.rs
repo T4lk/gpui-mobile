@@ -183,6 +183,24 @@ pub fn android_meta_caps_lock(meta_state: i32) -> bool {
     meta_state & AMETA_CAPS_LOCK_ON != 0
 }
 
+/// Keys Android itself acts on: volume (the active stream, the volume panel), media
+/// buttons (dispatched to the app's MediaSession), call, camera, power and brightness.
+/// The app must return them unhandled instead of feeding them to GPUI.
+pub fn is_system_key(key_code: i32) -> bool {
+    matches!(
+        key_code,
+        AKEYCODE_VOLUME_UP | AKEYCODE_VOLUME_DOWN | AKEYCODE_VOLUME_MUTE
+            | 5 | 6           // CALL, ENDCALL
+            | 26 | 27         // POWER, CAMERA
+            | 79              // HEADSETHOOK
+            | 85..=91         // MEDIA_PLAY_PAUSE, _STOP, _NEXT, _PREVIOUS, _REWIND, _FAST_FORWARD, MUTE
+            | 126..=130       // MEDIA_PLAY, _PAUSE, _CLOSE, _EJECT, _RECORD
+            | 220 | 221       // BRIGHTNESS_DOWN, BRIGHTNESS_UP
+            | 222             // MEDIA_AUDIO_TRACK
+            | 272..=275 // MEDIA_SKIP_FORWARD, _SKIP_BACKWARD, _STEP_FORWARD, _STEP_BACKWARD
+    )
+}
+
 /// Convert an Android key code to a GPUI key name string.
 ///
 /// Returns `None` for key codes that should be ignored (e.g. pure modifier

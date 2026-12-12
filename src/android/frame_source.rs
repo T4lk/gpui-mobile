@@ -42,7 +42,7 @@ use std::{
     cell::RefCell,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering},
         mpsc, OnceLock,
     },
     time::{Duration, Instant},
@@ -54,11 +54,24 @@ use crate::frame_pacer::FramePacer;
 /// this much latency instead of a frozen app.
 const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
 
-/// The refresh interval the pacer assumes: a frame slower than this stops
-/// waiting for vsyncs, and the clock fallback spaces frames by it. 60 Hz is
-/// the common case; a faster display only makes an overrunning frame wait
-/// one extra vsync before pacing gives way.
+/// The refresh interval the pacer assumes until the choreographer reports
+/// the display's (see [`refresh_interval`]): a frame slower than this stops
+/// waiting for vsyncs, and the clock fallback spaces frames by it.
 const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// The display's vsync period in nanoseconds as last reported by
+/// `AChoreographer_registerRefreshRateCallback` (API 30+); 0 while unknown.
+static VSYNC_PERIOD_NS: AtomicI64 = AtomicI64::new(0);
+
+/// The vsync period changed and the loop has not applied it yet.
+static PERIOD_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The display's refresh interval, once the choreographer has reported it
+/// (API 30+). `None` before that and on older systems.
+pub(crate) fn refresh_interval() -> Option<Duration> {
+    let ns = VSYNC_PERIOD_NS.load(Ordering::Acquire);
+    (ns > 0).then(|| Duration::from_nanos(ns as u64))
+}
 
 thread_local! {
     /// The loop thread's pacer, installed by [`install`].
@@ -104,7 +117,7 @@ pub(crate) fn install() {
                     POST_REQUESTED.store(true, Ordering::Release);
                     wake_looper(&VSYNC_LOOPER);
                 }),
-                REFRESH_INTERVAL,
+                refresh_interval().unwrap_or(REFRESH_INTERVAL),
             )
         } else {
             log::warn!("frame_source: no AChoreographer available; pacing by clock");
@@ -147,6 +160,7 @@ fn vsync_thread(ready: mpsc::Sender<bool>) {
         return;
     }
     VSYNC_LOOPER.store(looper, Ordering::Release);
+    register_refresh_rate_callback(choreographer);
     let _ = ready.send(true);
 
     loop {
@@ -174,6 +188,75 @@ unsafe extern "C" fn on_vsync(
 ) {
     FRAME_DUE.store(true, Ordering::Release);
     wake_looper(&MAIN_LOOPER);
+}
+
+type RefreshRateCallback = unsafe extern "C" fn(i64, *mut std::ffi::c_void);
+type RegisterRefreshRateCallbackFn =
+    unsafe extern "C" fn(*mut ndk_sys::AChoreographer, RefreshRateCallback, *mut std::ffi::c_void);
+
+/// Subscribes to the display's vsync period (fired once right after
+/// registration, then on every mode change). API 30+, resolved at runtime so
+/// the library still loads on older systems, where the period stays unknown.
+fn register_refresh_rate_callback(choreographer: *mut ndk_sys::AChoreographer) {
+    let name = b"AChoreographer_registerRefreshRateCallback\0";
+    // SAFETY: plain symbol lookups; `libandroid.so` is already loaded (we
+    // link it), so `RTLD_NOLOAD` only returns a handle to it.
+    let symbol = unsafe {
+        let mut symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast());
+        if symbol.is_null() {
+            let lib = libc::dlopen(
+                b"libandroid.so\0".as_ptr().cast(),
+                libc::RTLD_NOW | libc::RTLD_NOLOAD,
+            );
+            if !lib.is_null() {
+                symbol = libc::dlsym(lib, name.as_ptr().cast());
+            }
+        }
+        symbol
+    };
+    if symbol.is_null() {
+        log::info!("frame_source: no refresh-rate callback (API < 30); display rate unknown");
+        return;
+    }
+    // SAFETY: the symbol has this signature (`<android/choreographer.h>`); the
+    // callback runs on this thread's looper and takes no data.
+    unsafe {
+        let register =
+            std::mem::transmute::<*mut std::ffi::c_void, RegisterRefreshRateCallbackFn>(symbol);
+        register(choreographer, on_refresh_rate, ptr::null_mut());
+    }
+}
+
+unsafe extern "C" fn on_refresh_rate(vsync_period_nanos: i64, _data: *mut std::ffi::c_void) {
+    if vsync_period_nanos <= 0 {
+        return;
+    }
+    let previous = VSYNC_PERIOD_NS.swap(vsync_period_nanos, Ordering::AcqRel);
+    if previous != vsync_period_nanos {
+        log::info!(
+            "frame_source: display refresh {:.1} Hz",
+            1e9 / vsync_period_nanos as f64
+        );
+        PERIOD_CHANGED.store(true, Ordering::Release);
+        wake_looper(&MAIN_LOOPER);
+    }
+}
+
+/// Applies a vsync period the choreographer reported since the last call:
+/// the pacer's interval follows it, and GPUI re-reads the display so
+/// `Window::refresh_interval` reports it. Loop thread only, outside GPUI.
+fn apply_period_change() {
+    if !PERIOD_CHANGED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(interval) = refresh_interval() {
+        PACER.with(|slot| {
+            if let Some(pacer) = slot.borrow().as_ref() {
+                pacer.set_interval(interval);
+            }
+        });
+    }
+    super::platform::notify_displays_changed();
 }
 
 fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
@@ -218,6 +301,7 @@ pub(crate) fn resume() {
 /// Whether the loop should tick GPUI now. Call once per loop iteration,
 /// only while the window can draw; a frame left untaken stays due.
 pub(crate) fn take_frame() -> bool {
+    apply_period_change();
     if OFF_THREAD_DEMAND.swap(false, Ordering::AcqRel) {
         schedule_frame();
     }

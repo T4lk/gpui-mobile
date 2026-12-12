@@ -25,6 +25,10 @@ use std::fmt;
 use ndk::asset::AssetManager;
 use ndk::configuration::Configuration;
 
+/// The id of the window-backed display (headless displays derive theirs
+/// from their size).
+const WINDOW_DISPLAY_ID: u64 = 1 << 62;
+
 // Well-known Android density buckets (dp/inch).
 const DENSITY_DEFAULT: i32 = 160;
 
@@ -73,7 +77,10 @@ impl AndroidDisplay {
             DENSITY_DEFAULT
         };
         let scale_factor = density as f32 / DENSITY_DEFAULT as f32;
-        let id = window.ptr().as_ptr() as u64;
+        // One display per activity, and it outlives its surfaces: a stable id
+        // keeps the window's `display_id` valid across surface swaps (the
+        // window keeps the display it was opened on).
+        let id = WINDOW_DISPLAY_ID;
 
         Self {
             window: Some(window.clone()),
@@ -230,9 +237,13 @@ impl PlatformDisplay for AndroidDisplay {
     }
 
     fn refresh_interval(&self) -> Option<std::time::Duration> {
-        // Android frame pacing is driven by Choreographer, not a queried refresh
-        // interval; report unknown and let the caller fall back to its default.
-        None
+        // The vsync period the choreographer reports (API 30+); unknown before
+        // its first report and on older systems.
+        if self.window.is_some() {
+            super::frame_source::refresh_interval()
+        } else {
+            None
+        }
     }
 
     fn uuid(&self) -> Result<uuid::Uuid> {
